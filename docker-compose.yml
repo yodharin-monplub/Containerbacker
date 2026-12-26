@@ -1,0 +1,19 @@
+services:
+  containerbacker:
+    build: .
+    container_name: containerbacker
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      - HOST=0.0.0.0
+      - PORT=${PORT:-3080}
+      - DATA_DIR=/app/data
+      - BACKUP_TEMP_DIR=/app/data/tmp
+      - DOCKER_HOST=/var/run/docker.sock
+    ports:
+      # Bind to localhost by default for safety; place behind a reverse proxy for remote access.
+      - "127.0.0.1:${PORT:-3080}:${PORT:-3080}"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - ./data:/app/data

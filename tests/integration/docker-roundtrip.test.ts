@@ -53,7 +53,10 @@ function createMockCloudProvider(
       if (options?.failUpload) {
         throw new Error(`Simulated ${id} upload outage`);
       }
-      const folderDir = path.join(backingDir, id, input.snapshotName);
+      const relKey = input.containerFolderName
+        ? `${input.containerFolderName}/${input.snapshotName}`
+        : input.snapshotName;
+      const folderDir = path.join(backingDir, id, ...relKey.split('/'));
       await fs.promises.mkdir(folderDir, { recursive: true });
       const files: Record<string, { id: string; size: number }> = {};
       let total = 0;
@@ -61,13 +64,13 @@ function createMockCloudProvider(
         const dest = path.join(folderDir, f.name);
         await fs.promises.copyFile(f.localPath, dest);
         const st = await fs.promises.stat(dest);
-        files[f.name] = { id: `${id}:${input.snapshotName}:${f.name}`, size: st.size };
+        files[f.name] = { id: `${id}:${relKey}:${f.name}`, size: st.size };
         total += st.size;
       }
-      store.set(input.snapshotName, folderDir);
+      store.set(relKey, folderDir);
       return {
-        remoteFolderId: input.snapshotName,
-        remoteFolderPath: `/Containerbacker/${input.snapshotName}`,
+        remoteFolderId: relKey,
+        remoteFolderPath: `${input.parentFolderPath.replace(/\/+$/, '')}/${relKey}`,
         files,
         totalBytesUploaded: total,
       };
@@ -97,7 +100,7 @@ function createMockCloudProvider(
   };
 }
 
-describe('Docker backup -> verify -> redeploy round-trip (isolated busybox container)', () => {
+describe('Docker backup -> verify -> redeploy round-trip (isolated container)', () => {
   const testName = `containerbacker-test-${Date.now()}`;
   const docker = new DockerService('/var/run/docker.sock');
   let workDir = '';
@@ -116,7 +119,7 @@ describe('Docker backup -> verify -> redeploy round-trip (isolated busybox conta
     }
   });
 
-  it('backs up busybox container, handles partial failure Discord alert, blocks tampered checksum, and redeploys cleanly', async () => {
+  it('backs up isolated container to /containerbacker/{name}/{timestamp}, handles partial failure alert, blocks tampered checksum, redeploys, and prunes cleanly', async () => {
     workDir = await fs.promises.mkdtemp(path.join(os.tmpdir(), 'cb-roundtrip-'));
     const tempDir = path.join(workDir, 'staging');
     const mockCloudDir = path.join(workDir, 'cloud');
@@ -166,8 +169,8 @@ describe('Docker backup -> verify -> redeploy round-trip (isolated busybox conta
         refreshTokenEnc: encryptSecret('refresh-tok', key),
         tokenExpiresAt: new Date(Date.now() + 3600_000).toISOString(),
         folderId: `${p}-root`,
-        folderName: 'Containerbacker',
-        folderPath: '/Containerbacker',
+        folderName: 'containerbacker',
+        folderPath: '/containerbacker',
       });
     }
 
@@ -178,11 +181,27 @@ describe('Docker backup -> verify -> redeploy round-trip (isolated busybox conta
     });
     const orchestrator = new BackupOrchestrator(repo, config, docker, tokens, notifier);
 
-    // Create isolated test container using already-local busybox:latest
+    // Pick an already-local tiny image so tests work offline without pulling
+    const preferredImages = ['busybox:latest', 'alpine:latest', 'redis:7-alpine'];
+    let chosenImage: string | null = null;
+    for (const candidate of preferredImages) {
+      try {
+        await docker.getClient().getImage(candidate).inspect();
+        chosenImage = candidate;
+        break;
+      } catch {
+        // try next local image
+      }
+    }
+    if (!chosenImage) {
+      throw new Error(`No suitable local test image found among: ${preferredImages.join(', ')}`);
+    }
+
     const created = await docker.getClient().createContainer({
       name: testName,
-      Image: 'busybox:latest',
-      Cmd: ['sh', '-c', 'sleep 120'],
+      Image: chosenImage,
+      Entrypoint: ['sh', '-c'],
+      Cmd: ['sleep 120'],
       Env: ['CB_TEST_VAR=hello_redeploy'],
       Labels: { 'cb.test.suite': 'roundtrip' },
     });
@@ -214,12 +233,19 @@ describe('Docker backup -> verify -> redeploy round-trip (isolated busybox conta
     const snap = repo.listSnapshots({ containerName: testName })[0];
     expect(snap).toBeDefined();
     expect(snap.status).toBe('partial');
-    expect(snap.uploads.find((u) => u.provider === 'google_drive')?.status).toBe('success');
+    expect(snap.snapshotName).toMatch(
+      new RegExp(`^${testName}/\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2}Z$`),
+    );
+    const gdUpload = snap.uploads.find((u) => u.provider === 'google_drive');
+    expect(gdUpload?.status).toBe('success');
+    expect(gdUpload?.remoteFolderPath).toMatch(
+      new RegExp(`^/containerbacker/${testName}/\\d{4}-\\d{2}-\\d{2}_\\d{2}-\\d{2}-\\d{2}Z$`),
+    );
     expect(snap.uploads.find((u) => u.provider === 'onedrive')?.status).toBe('failed');
 
     // 3. Corrupted checksum must abort BEFORE touching Docker
     const corruptedDir = path.join(workDir, 'corrupted');
-    await gdrive.downloadSnapshot('tok', snap.snapshotName, corruptedDir);
+    await gdrive.downloadSnapshot('tok', gdUpload!.remoteFolderId!, corruptedDir);
     await fs.promises.appendFile(path.join(corruptedDir, ARCHIVE_FILENAME), 'TAMPER');
     await expect(
       docker.redeployFromBundle(corruptedDir, {
@@ -234,7 +260,7 @@ describe('Docker backup -> verify -> redeploy round-trip (isolated busybox conta
     createdContainerId = null;
 
     const restoreDir = path.join(workDir, 'restore');
-    await gdrive.downloadSnapshot('tok', snap.snapshotName, restoreDir);
+    await gdrive.downloadSnapshot('tok', gdUpload!.remoteFolderId!, restoreDir);
     const redeployed = await docker.redeployFromBundle(restoreDir, {
       conflictStrategy: 'abort',
       startAfterCreate: true,
@@ -248,7 +274,23 @@ describe('Docker backup -> verify -> redeploy round-trip (isolated busybox conta
     expect(inspect.State.Running).toBe(true);
     expect(inspect.Config.Env).toContain('CB_TEST_VAR=hello_redeploy');
     expect(inspect.Config.Labels?.['cb.test.suite']).toBe('roundtrip');
-    expect(inspect.Config.Cmd).toEqual(['sh', '-c', 'sleep 120']);
+    expect(inspect.Config.Cmd).toEqual(['sleep 120']);
+
+    // 5. Retention prune deletes nested remoteFolderId cleanly
+    repo.updatePolicy(policy.id, { minBackupsToKeep: 0, retentionHours: 1 });
+    const twoHoursAgo = new Date(Date.now() - 2 * 3600_000).toISOString();
+    db.prepare('UPDATE backup_snapshots SET created_at = ?, expires_at = ? WHERE id = ?').run(
+      twoHoursAgo,
+      twoHoursAgo,
+      snap.id,
+    );
+    const pruneRes = await orchestrator.runRetentionPrune(policy.id);
+    expect(pruneRes.prunedSnapshots).toBe(1);
+    expect(pruneRes.remoteDeletesSucceeded).toBe(1);
+    expect(pruneRes.errors).toEqual([]);
+    expect(
+      fs.existsSync(path.join(mockCloudDir, 'google_drive', ...gdUpload!.remoteFolderId!.split('/'))),
+    ).toBe(false);
 
     db.close();
   });

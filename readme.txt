@@ -35,8 +35,12 @@ You manage everything from a local web dashboard:
 2. HOW IT WORKS (BACKUP BUNDLE STRUCTURE)
 --------------------------------------------------------------------------------
 
-Each scheduled or manual backup creates a timestamped snapshot folder on the
-selected cloud provider(s) containing three files:
+Each scheduled or manual backup uploads a self-contained snapshot folder to:
+
+  /containerbacker/{container_name}/{YYYY-MM-DD_HH-mm-ssZ}/
+    (or under the custom root folder you select in Cloud Storage)
+
+containing three files:
 
   image.tar.gz
       Streamed export of the exact Docker image (`docker save` -> gzip).

@@ -170,8 +170,11 @@ export function CloudView({ health, providers, onRefresh, onToast }: CloudViewPr
                     <div className="text-xs">
                       <span className="text-slate-400">Target Backup Folder: </span>
                       <span className="font-mono text-sky-300">
-                        {p.folderName || 'Containerbacker (auto)'}
+                        {p.folderPath || (p.folderName ? `/${p.folderName}` : '/containerbacker (auto)')}
                       </span>
+                      <div className="mt-0.5 font-mono text-[11px] text-slate-500">
+                        Saves to: {(p.folderPath || (p.folderName ? `/${p.folderName}` : '/containerbacker')).replace(/\/+$/, '')}/&#123;container_name&#125;/&#123;YYYY-MM-DD_HH-mm-ssZ&#125;
+                      </div>
                     </div>
                     <button
                       onClick={() => void loadFolders(p.id)}

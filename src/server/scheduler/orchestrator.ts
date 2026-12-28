@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AppConfig } from '../config.js';
@@ -260,6 +261,14 @@ export class BackupOrchestrator {
           }
 
           totalBytes += bundle.archiveSizeBytes;
+          let backupFolderName = bundle.backupFolderName;
+          let snapshotName = bundle.snapshotName;
+          if (this.repo.getSnapshotByName(snapshotName)) {
+            const suffix = crypto.randomBytes(3).toString('hex');
+            backupFolderName = `${bundle.backupFolderName}_${suffix}`;
+            snapshotName = `${bundle.containerFolderName}/${backupFolderName}`;
+          }
+
           snapshotId = this.repo.createSnapshot({
             runId,
             policyId,
@@ -267,7 +276,7 @@ export class BackupOrchestrator {
             containerName: container.name,
             imageRef: bundle.manifest.image.ref,
             imageId: bundle.manifest.image.id,
-            snapshotName: bundle.snapshotName,
+            snapshotName,
             expiresAt: expiresAtIso,
           });
           this.repo.updateSnapshot(snapshotId, {
@@ -300,7 +309,8 @@ export class BackupOrchestrator {
                 accessToken,
                 parentFolderId: targetFolder.id,
                 parentFolderPath: targetFolder.path,
-                snapshotName: bundle.snapshotName,
+                containerFolderName: bundle.containerFolderName,
+                snapshotName: backupFolderName,
                 files: uploadFiles,
               });
 

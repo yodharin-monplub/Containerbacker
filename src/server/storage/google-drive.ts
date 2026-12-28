@@ -48,6 +48,12 @@ function escapeDriveQuery(val: string): string {
   return val.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
 }
 
+function normalizeFolderPath(p: string): string {
+  const trimmed = p.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+}
+
 export class GoogleDriveProvider implements CloudStorageProvider {
   readonly id = 'google_drive' as const;
   readonly displayName = 'Google Drive';
@@ -221,7 +227,12 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     const searchData = (await searchRes.json()) as { files?: DriveFileEntry[] };
     if (searchData.files && searchData.files.length > 0) {
       const found = searchData.files[0];
-      return { id: found.id, name: found.name, path: found.name, parentId };
+      return {
+        id: found.id,
+        name: found.name,
+        path: parentId === 'root' ? `/${found.name}` : found.name,
+        parentId,
+      };
     }
 
     const createRes = await fetchWithRetry(
@@ -245,7 +256,12 @@ export class GoogleDriveProvider implements CloudStorageProvider {
       throw new Error(redactSecrets(`Google Drive folder create failed (${createRes.status}): ${txt.slice(0, 300)}`));
     }
     const created = (await createRes.json()) as DriveFileEntry;
-    return { id: created.id, name: created.name, path: created.name, parentId };
+    return {
+      id: created.id,
+      name: created.name,
+      path: parentId === 'root' ? `/${created.name}` : created.name,
+      parentId,
+    };
   }
 
   private async uploadFileResumable(params: {
@@ -362,7 +378,19 @@ export class GoogleDriveProvider implements CloudStorageProvider {
   }
 
   async uploadSnapshot(input: UploadSnapshotInput): Promise<UploadSnapshotResult> {
-    const folder = await this.ensureFolder(input.accessToken, input.snapshotName, input.parentFolderId);
+    let targetParentId = input.parentFolderId;
+    let targetParentPath = normalizeFolderPath(input.parentFolderPath);
+    if (input.containerFolderName) {
+      const containerFolder = await this.ensureFolder(
+        input.accessToken,
+        input.containerFolderName,
+        targetParentId,
+      );
+      targetParentId = containerFolder.id;
+      targetParentPath = `${targetParentPath}/${containerFolder.name}`;
+    }
+
+    const folder = await this.ensureFolder(input.accessToken, input.snapshotName, targetParentId);
     const files: Record<string, { id: string; size: number }> = {};
     let totalBytesUploaded = 0;
 
@@ -383,7 +411,7 @@ export class GoogleDriveProvider implements CloudStorageProvider {
 
     return {
       remoteFolderId: folder.id,
-      remoteFolderPath: `${input.parentFolderPath.replace(/\/+$/, '')}/${folder.name}`,
+      remoteFolderPath: `${targetParentPath}/${folder.name}`,
       files,
       totalBytesUploaded,
     };
@@ -410,57 +438,104 @@ export class GoogleDriveProvider implements CloudStorageProvider {
     return data.files ?? [];
   }
 
-  async listRemoteSnapshots(accessToken: string, rootFolderId: string): Promise<RemoteSnapshotInfo[]> {
-    const entries = await this.listChildren(accessToken, rootFolderId);
-    const folders = entries.filter((e) => e.mimeType === FOLDER_MIME);
-    const snapshots: RemoteSnapshotInfo[] = [];
-
-    for (const folder of folders) {
-      const children = await this.listChildren(accessToken, folder.id);
-      const fileMap: Record<string, { id: string; size?: number }> = {};
-      for (const c of children) {
-        if (c.mimeType !== FOLDER_MIME) {
-          fileMap[c.name] = {
-            id: c.id,
-            size: c.size ? Number(c.size) : undefined,
-          };
-        }
+  private async buildRemoteSnapshot(
+    accessToken: string,
+    folder: DriveFileEntry,
+    children: DriveFileEntry[],
+    folderName: string,
+    folderPath: string,
+    fallbackContainerName: string | null,
+  ): Promise<RemoteSnapshotInfo | null> {
+    const fileMap: Record<string, { id: string; size?: number }> = {};
+    for (const c of children) {
+      if (c.mimeType !== FOLDER_MIME) {
+        fileMap[c.name] = {
+          id: c.id,
+          size: c.size ? Number(c.size) : undefined,
+        };
       }
-      const hasArchive = Boolean(fileMap[ARCHIVE_FILENAME]);
-      const hasManifest = Boolean(fileMap[MANIFEST_FILENAME]);
-      const hasChecksums = Boolean(fileMap[CHECKSUMS_FILENAME]);
-      if (!hasArchive && !hasManifest) continue;
+    }
+    const hasArchive = Boolean(fileMap[ARCHIVE_FILENAME]);
+    const hasManifest = Boolean(fileMap[MANIFEST_FILENAME]);
+    const hasChecksums = Boolean(fileMap[CHECKSUMS_FILENAME]);
+    if (!hasArchive && !hasManifest) return null;
 
-      let containerName: string | null = null;
-      let imageRef: string | null = null;
-      if (hasManifest) {
-        try {
-          const text = await this.downloadRemoteFileText(accessToken, fileMap[MANIFEST_FILENAME].id);
-          const parsed = JSON.parse(text) as { containerName?: string; image?: { ref?: string } };
-          containerName = parsed.containerName ?? null;
-          imageRef = parsed.image?.ref ?? null;
-        } catch {
-          // Leave null if unreadable
-        }
+    let containerName: string | null = fallbackContainerName;
+    let imageRef: string | null = null;
+    if (hasManifest) {
+      try {
+        const text = await this.downloadRemoteFileText(accessToken, fileMap[MANIFEST_FILENAME].id);
+        const parsed = JSON.parse(text) as { containerName?: string; image?: { ref?: string } };
+        containerName = parsed.containerName ?? fallbackContainerName;
+        imageRef = parsed.image?.ref ?? null;
+      } catch {
+        // Leave fallback if unreadable
       }
-
-      snapshots.push({
-        provider: 'google_drive',
-        folderId: folder.id,
-        folderName: folder.name,
-        folderPath: folder.name,
-        createdAt: folder.createdTime ?? folder.modifiedTime ?? null,
-        archiveSizeBytes: fileMap[ARCHIVE_FILENAME]?.size ?? 0,
-        containerName,
-        imageRef,
-        hasManifest,
-        hasArchive,
-        hasChecksums,
-        files: fileMap,
-      });
     }
 
-    return snapshots;
+    return {
+      provider: 'google_drive',
+      folderId: folder.id,
+      folderName,
+      folderPath,
+      createdAt: folder.createdTime ?? folder.modifiedTime ?? null,
+      archiveSizeBytes: fileMap[ARCHIVE_FILENAME]?.size ?? 0,
+      containerName,
+      imageRef,
+      hasManifest,
+      hasArchive,
+      hasChecksums,
+      files: fileMap,
+    };
+  }
+
+  async listRemoteSnapshots(
+    accessToken: string,
+    rootFolderId: string,
+    rootFolderPath = '',
+  ): Promise<RemoteSnapshotInfo[]> {
+    const rootBase = normalizeFolderPath(rootFolderPath);
+    const entries = await this.listChildren(accessToken, rootFolderId);
+    const topFolders = entries.filter((e) => e.mimeType === FOLDER_MIME);
+    const snapshots: RemoteSnapshotInfo[] = [];
+
+    for (const topFolder of topFolders) {
+      const topChildren = await this.listChildren(accessToken, topFolder.id);
+      const directSnap = await this.buildRemoteSnapshot(
+        accessToken,
+        topFolder,
+        topChildren,
+        topFolder.name,
+        rootBase ? `${rootBase}/${topFolder.name}` : topFolder.name,
+        null,
+      );
+      if (directSnap) {
+        snapshots.push(directSnap);
+      }
+
+      const subFolders = topChildren.filter((c) => c.mimeType === FOLDER_MIME);
+      for (const subFolder of subFolders) {
+        const subChildren = await this.listChildren(accessToken, subFolder.id);
+        const nestedName = `${topFolder.name}/${subFolder.name}`;
+        const nestedSnap = await this.buildRemoteSnapshot(
+          accessToken,
+          subFolder,
+          subChildren,
+          nestedName,
+          rootBase ? `${rootBase}/${nestedName}` : nestedName,
+          topFolder.name,
+        );
+        if (nestedSnap) {
+          snapshots.push(nestedSnap);
+        }
+      }
+    }
+
+    return snapshots.sort(
+      (a, b) =>
+        (b.createdAt ?? '').localeCompare(a.createdAt ?? '') ||
+        b.folderName.localeCompare(a.folderName),
+    );
   }
 
   async downloadRemoteFileText(accessToken: string, fileId: string): Promise<string> {

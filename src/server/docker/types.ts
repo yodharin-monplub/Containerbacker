@@ -91,6 +91,8 @@ export interface ContainerSummary {
 export interface ExportedBundle {
   bundleDir: string;
   snapshotName: string;
+  containerFolderName: string;
+  backupFolderName: string;
   manifest: DeploymentManifest;
   archivePath: string;
   manifestPath: string;

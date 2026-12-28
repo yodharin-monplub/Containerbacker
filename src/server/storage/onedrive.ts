@@ -47,6 +47,12 @@ function cleanGraphPath(rawPath?: string, name?: string): string {
   return `${base.replace(/\/+$/, '')}/${name}`;
 }
 
+function normalizeFolderPath(p: string): string {
+  const trimmed = p.trim().replace(/\/+$/, '');
+  if (!trimmed) return '';
+  return trimmed.startsWith('/') ? trimmed : `/${trimmed}`;
+}
+
 export class OneDriveProvider implements CloudStorageProvider {
   readonly id = 'onedrive' as const;
   readonly displayName = 'OneDrive';
@@ -363,7 +369,19 @@ export class OneDriveProvider implements CloudStorageProvider {
   }
 
   async uploadSnapshot(input: UploadSnapshotInput): Promise<UploadSnapshotResult> {
-    const folder = await this.ensureFolder(input.accessToken, input.snapshotName, input.parentFolderId);
+    let targetParentId = input.parentFolderId;
+    let targetParentPath = normalizeFolderPath(input.parentFolderPath);
+    if (input.containerFolderName) {
+      const containerFolder = await this.ensureFolder(
+        input.accessToken,
+        input.containerFolderName,
+        targetParentId,
+      );
+      targetParentId = containerFolder.id;
+      targetParentPath = `${targetParentPath}/${containerFolder.name}`;
+    }
+
+    const folder = await this.ensureFolder(input.accessToken, input.snapshotName, targetParentId);
     const files: Record<string, { id: string; size: number }> = {};
     let totalBytesUploaded = 0;
 
@@ -383,7 +401,7 @@ export class OneDriveProvider implements CloudStorageProvider {
 
     return {
       remoteFolderId: folder.id,
-      remoteFolderPath: `${input.parentFolderPath.replace(/\/+$/, '')}/${folder.name}`,
+      remoteFolderPath: `${targetParentPath}/${folder.name}`,
       files,
       totalBytesUploaded,
     };
@@ -403,54 +421,111 @@ export class OneDriveProvider implements CloudStorageProvider {
     return data.value ?? [];
   }
 
-  async listRemoteSnapshots(accessToken: string, rootFolderId: string): Promise<RemoteSnapshotInfo[]> {
-    const entries = await this.listChildren(accessToken, rootFolderId);
-    const folders = entries.filter((e) => Boolean(e.folder));
-    const snapshots: RemoteSnapshotInfo[] = [];
-
-    for (const folder of folders) {
-      const children = await this.listChildren(accessToken, folder.id);
-      const fileMap: Record<string, { id: string; size?: number }> = {};
-      for (const c of children) {
-        if (!c.folder) {
-          fileMap[c.name] = { id: c.id, size: c.size };
-        }
+  private async buildRemoteSnapshot(
+    accessToken: string,
+    folder: GraphItem,
+    children: GraphItem[],
+    folderName: string,
+    folderPath: string,
+    fallbackContainerName: string | null,
+  ): Promise<RemoteSnapshotInfo | null> {
+    const fileMap: Record<string, { id: string; size?: number }> = {};
+    for (const c of children) {
+      if (!c.folder) {
+        fileMap[c.name] = { id: c.id, size: c.size };
       }
-      const hasArchive = Boolean(fileMap[ARCHIVE_FILENAME]);
-      const hasManifest = Boolean(fileMap[MANIFEST_FILENAME]);
-      const hasChecksums = Boolean(fileMap[CHECKSUMS_FILENAME]);
-      if (!hasArchive && !hasManifest) continue;
+    }
+    const hasArchive = Boolean(fileMap[ARCHIVE_FILENAME]);
+    const hasManifest = Boolean(fileMap[MANIFEST_FILENAME]);
+    const hasChecksums = Boolean(fileMap[CHECKSUMS_FILENAME]);
+    if (!hasArchive && !hasManifest) return null;
 
-      let containerName: string | null = null;
-      let imageRef: string | null = null;
-      if (hasManifest) {
-        try {
-          const text = await this.downloadRemoteFileText(accessToken, fileMap[MANIFEST_FILENAME].id);
-          const parsed = JSON.parse(text) as { containerName?: string; image?: { ref?: string } };
-          containerName = parsed.containerName ?? null;
-          imageRef = parsed.image?.ref ?? null;
-        } catch {
-          // Leave null if unreadable
-        }
+    let containerName: string | null = fallbackContainerName;
+    let imageRef: string | null = null;
+    if (hasManifest) {
+      try {
+        const text = await this.downloadRemoteFileText(accessToken, fileMap[MANIFEST_FILENAME].id);
+        const parsed = JSON.parse(text) as { containerName?: string; image?: { ref?: string } };
+        containerName = parsed.containerName ?? fallbackContainerName;
+        imageRef = parsed.image?.ref ?? null;
+      } catch {
+        // Leave fallback if unreadable
       }
-
-      snapshots.push({
-        provider: 'onedrive',
-        folderId: folder.id,
-        folderName: folder.name,
-        folderPath: cleanGraphPath(folder.parentReference?.path, folder.name),
-        createdAt: folder.createdDateTime ?? folder.lastModifiedDateTime ?? null,
-        archiveSizeBytes: fileMap[ARCHIVE_FILENAME]?.size ?? 0,
-        containerName,
-        imageRef,
-        hasManifest,
-        hasArchive,
-        hasChecksums,
-        files: fileMap,
-      });
     }
 
-    return snapshots.sort((a, b) => (b.createdAt ?? '').localeCompare(a.createdAt ?? ''));
+    return {
+      provider: 'onedrive',
+      folderId: folder.id,
+      folderName,
+      folderPath,
+      createdAt: folder.createdDateTime ?? folder.lastModifiedDateTime ?? null,
+      archiveSizeBytes: fileMap[ARCHIVE_FILENAME]?.size ?? 0,
+      containerName,
+      imageRef,
+      hasManifest,
+      hasArchive,
+      hasChecksums,
+      files: fileMap,
+    };
+  }
+
+  async listRemoteSnapshots(
+    accessToken: string,
+    rootFolderId: string,
+    rootFolderPath = '',
+  ): Promise<RemoteSnapshotInfo[]> {
+    const rootBase = normalizeFolderPath(rootFolderPath);
+    const entries = await this.listChildren(accessToken, rootFolderId);
+    const topFolders = entries.filter((e) => Boolean(e.folder));
+    const snapshots: RemoteSnapshotInfo[] = [];
+
+    for (const topFolder of topFolders) {
+      const topChildren = await this.listChildren(accessToken, topFolder.id);
+      const directPath = topFolder.parentReference?.path
+        ? cleanGraphPath(topFolder.parentReference.path, topFolder.name)
+        : rootBase
+          ? `${rootBase}/${topFolder.name}`
+          : topFolder.name;
+      const directSnap = await this.buildRemoteSnapshot(
+        accessToken,
+        topFolder,
+        topChildren,
+        topFolder.name,
+        directPath,
+        null,
+      );
+      if (directSnap) {
+        snapshots.push(directSnap);
+      }
+
+      const subFolders = topChildren.filter((c) => Boolean(c.folder));
+      for (const subFolder of subFolders) {
+        const subChildren = await this.listChildren(accessToken, subFolder.id);
+        const nestedName = `${topFolder.name}/${subFolder.name}`;
+        const nestedPath = subFolder.parentReference?.path
+          ? cleanGraphPath(subFolder.parentReference.path, subFolder.name)
+          : rootBase
+            ? `${rootBase}/${nestedName}`
+            : nestedName;
+        const nestedSnap = await this.buildRemoteSnapshot(
+          accessToken,
+          subFolder,
+          subChildren,
+          nestedName,
+          nestedPath,
+          topFolder.name,
+        );
+        if (nestedSnap) {
+          snapshots.push(nestedSnap);
+        }
+      }
+    }
+
+    return snapshots.sort(
+      (a, b) =>
+        (b.createdAt ?? '').localeCompare(a.createdAt ?? '') ||
+        b.folderName.localeCompare(a.folderName),
+    );
   }
 
   async downloadRemoteFileText(accessToken: string, fileId: string): Promise<string> {

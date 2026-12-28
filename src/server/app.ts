@@ -589,7 +589,9 @@ export async function createApp(deps: AppDeps): Promise<FastifyInstance> {
       try {
         const accessToken = await tokens.getValidAccessToken(source);
         const folder = await tokens.ensureTargetFolder(source, accessToken);
-        const remote = await tokens.getProvider(source).listRemoteSnapshots(accessToken, folder.id);
+        const remote = await tokens
+          .getProvider(source)
+          .listRemoteSnapshots(accessToken, folder.id, folder.path);
         return { source, folder, backups: remote };
       } catch (err) {
         return reply.code(400).send({ error: redactSecrets(err instanceof Error ? err.message : String(err)) });

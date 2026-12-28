@@ -55,6 +55,11 @@ function normalizeContainerName(raw: string): string {
   return raw.replace(/^\/+/, '');
 }
 
+export function formatBackupFolderTimestamp(date: Date): string {
+  const iso = date.toISOString(); // YYYY-MM-DDTHH:mm:ss.sssZ
+  return `${iso.slice(0, 10)}_${iso.slice(11, 19).replace(/:/g, '-')}Z`;
+}
+
 function formatSnapshotTimestamp(date: Date): string {
   return date.toISOString().replace(/[-:]/g, '').replace(/\.\d{3}Z$/, 'Z');
 }
@@ -314,11 +319,12 @@ export class DockerService {
     await fs.promises.mkdir(stagingRootDir, { recursive: true });
     const manifest = await this.captureManifest(containerId);
 
-    const safeName = sanitizePathSegment(manifest.containerName, 48);
-    const stamp = formatSnapshotTimestamp(now);
+    const containerFolderName = sanitizePathSegment(manifest.containerName, 80);
+    const backupFolderName = formatBackupFolderTimestamp(now);
+    const snapshotName = `${containerFolderName}/${backupFolderName}`;
     const rand = crypto.randomBytes(3).toString('hex');
-    const snapshotName = `${safeName}_${stamp}_${rand}`;
-    const bundleDir = path.join(stagingRootDir, snapshotName);
+    const stagingDirName = `${containerFolderName}_${backupFolderName}_${rand}`;
+    const bundleDir = path.join(stagingRootDir, stagingDirName);
     await fs.promises.mkdir(bundleDir, { recursive: true });
 
     const archivePath = path.join(bundleDir, ARCHIVE_FILENAME);
@@ -363,6 +369,8 @@ export class DockerService {
       return {
         bundleDir,
         snapshotName,
+        containerFolderName,
+        backupFolderName,
         manifest,
         archivePath,
         manifestPath,

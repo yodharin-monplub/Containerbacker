@@ -37,6 +37,7 @@ export interface UploadSnapshotInput {
   accessToken: string;
   parentFolderId: string;
   parentFolderPath: string;
+  containerFolderName?: string;
   snapshotName: string;
   files: Array<{
     name: string;
@@ -74,7 +75,11 @@ export interface CloudStorageProvider {
   listFolders(accessToken: string, parentId?: string): Promise<RemoteFolder[]>;
   ensureFolder(accessToken: string, name: string, parentId?: string): Promise<RemoteFolder>;
   uploadSnapshot(input: UploadSnapshotInput): Promise<UploadSnapshotResult>;
-  listRemoteSnapshots(accessToken: string, rootFolderId: string): Promise<RemoteSnapshotInfo[]>;
+  listRemoteSnapshots(
+    accessToken: string,
+    rootFolderId: string,
+    rootFolderPath?: string,
+  ): Promise<RemoteSnapshotInfo[]>;
   downloadSnapshot(
     accessToken: string,
     remoteFolderId: string,

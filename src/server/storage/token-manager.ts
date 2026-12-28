@@ -4,6 +4,15 @@ import type { CloudProviderId, Repository } from '../db/repositories.js';
 import { ProviderAuthError, type CloudStorageProvider } from './types.js';
 
 const EXPIRY_BUFFER_MS = 5 * 60 * 1000;
+export const DEFAULT_BACKUP_ROOT_FOLDER = 'containerbacker';
+
+function normalizeRootPath(rawPath: string | null | undefined, fallbackName: string): string {
+  const cleaned = (rawPath || '').trim().replace(/\/+$/, '');
+  if (!cleaned) {
+    return `/${fallbackName.replace(/^\/+|\/+$/g, '')}`;
+  }
+  return cleaned.startsWith('/') ? cleaned : `/${cleaned}`;
+}
 
 export class TokenManager {
   constructor(
@@ -74,14 +83,17 @@ export class TokenManager {
       return {
         id: conn.folder_id,
         name: conn.folder_name,
-        path: conn.folder_path || `/${conn.folder_name}`,
+        path: normalizeRootPath(conn.folder_path, conn.folder_name),
       };
     }
-    const created = await this.providers[providerId].ensureFolder(accessToken, 'Containerbacker');
+    const created = await this.providers[providerId].ensureFolder(
+      accessToken,
+      DEFAULT_BACKUP_ROOT_FOLDER,
+    );
     const folder = {
       id: created.id,
       name: created.name,
-      path: created.path || `/${created.name}`,
+      path: normalizeRootPath(created.path, created.name),
     };
     this.repo.setCloudFolder(providerId, folder);
     return folder;

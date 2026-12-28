@@ -7,7 +7,7 @@ Self-hosted Ubuntu Linux web application that detects all Docker containers depl
 ## Features
 
 - **Container Detection**: Inspects all running and stopped containers via `/var/run/docker.sock` (image tag & immutable ID, ports, mounts, networks, restart policy, Compose labels).
-- **Redeployable Backup Bundles**: Every snapshot folder contains:
+- **Redeployable Backup Bundles**: Every snapshot is uploaded to `/containerbacker/{container_name}/{YYYY-MM-DD_HH-mm-ssZ}/` (or your selected root folder) and contains:
   - `image.tar.gz` — streamed `docker save` compressed with gzip (works offline even if the upstream registry deletes or overwrites the tag).
   - `manifest.json` — schema-versioned deployment manifest (env, ports, mounts, networks, entrypoint, cmd, restart policy, labels).
   - `checksums.sha256` — verified with SHA-256 **before** loading into Docker on restore.

@@ -280,7 +280,7 @@ export function BackupsView({ onToast, onRefreshHost }: BackupsViewProps) {
                   const complete = r.hasArchive && r.hasManifest && r.hasChecksums;
                   return (
                     <tr key={r.folderId} className="hover:bg-slate-800/30">
-                      <td className="px-4 py-3 font-mono text-xs text-slate-200">{r.folderName}</td>
+                      <td className="px-4 py-3 font-mono text-xs text-slate-200">{r.folderPath || r.folderName}</td>
                       <td className="px-4 py-3">
                         <div className="font-medium text-white">{r.containerName || 'Unknown'}</div>
                         <div className="font-mono text-xs text-slate-400">{r.imageRef || '—'}</div>
